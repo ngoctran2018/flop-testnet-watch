@@ -1,0 +1,32 @@
+name: FLOP Testnet watch
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # every 6 hours (UTC)
+  workflow_dispatch: {}      # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Testnet faucet readiness (read-only)
+        id: check
+        run: python3 check.py
+
+      - name: Open an issue when ready (notifies you)
+        if: steps.check.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          existing=$(gh issue list --state open --search "Testnet faucet ready" --json number --jq length)
+          if [ "$existing" = "0" ]; then
+            gh issue create \
+              --title "Testnet faucet ready" \
+              --body "All three official checks passed. Come back to Claude and say: faucet ready. Do not sign anything until you have re-checked https://faucet.flop.network/chain and /limits yourself."
+          fi
