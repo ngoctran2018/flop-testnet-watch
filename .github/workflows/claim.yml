@@ -1,0 +1,35 @@
+name: FLOP Testnet agent claim
+
+on:
+  workflow_dispatch:
+    inputs:
+      send:
+        description: "false = dry run only, true = send the claim"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+
+permissions:
+  contents: read
+
+jobs:
+  claim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install official polkadot-js libraries (versions at least 14 days old)
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --before="$(date -u -d '14 days ago' +%Y-%m-%d)" @polkadot/keyring @polkadot/util @polkadot/util-crypto
+
+      - name: Run claim
+        env:
+          AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
+          SEND: ${{ inputs.send }}
+        run: node claim.mjs
