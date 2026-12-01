@@ -15,7 +15,7 @@ const SEND = process.env.SEND === "true";
 const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
 const RESERVE = 50_000_000_000_000_000n; // keep 0.05 FLOP free for fees
-const SESSION_TIMEOUT_MS = 15 * 60 * 1000; // give up on one paid session after 15 minutes
+const SESSION_TIMEOUT_MS = 28 * 60 * 1000; // give up on one paid session after 28 minutes
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
@@ -188,17 +188,17 @@ async function main() {
       const timer = { id: null };
       const result = await Promise.race([
         sdk.runDirectSession({
-        api,
-        signer: pair,
-        miner: c.miner,
-        endpoint: c.endpoint,
-        model: c.slug,
-        chat,
-        maxFlop: escrow,
-        via: "force",
-        maxDurationSeconds: 1200,
-        onPrepared: async (intent) => { preparedId = hex(intent.channelId); console.log("channel prepared:", preparedId); },
-        onVerified: async () => { console.log("reply verified"); },
+          api,
+          signer: pair,
+          miner: c.miner,
+          endpoint: c.endpoint,
+          model: c.slug,
+          chat,
+          maxFlop: escrow,
+          via: "force",
+          maxDurationSeconds: 1200,
+          onPrepared: async (intent) => { preparedId = hex(intent.channelId); console.log("channel prepared:", preparedId); },
+          onVerified: async () => { console.log("reply verified"); },
         }),
         new Promise((_, rej) => { timer.id = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
       ]);
