@@ -2,8 +2,7 @@ name: FLOP Testnet agent spend
 
 on:
   schedule:
-    # once a day at 03:30 UTC (10:30 Vietnam time), one session of 9 FLOP
-    - cron: "30 3 * * *"
+    - cron: "20 */3 * * *"
   workflow_dispatch:
     inputs:
       send:
@@ -16,10 +15,6 @@ on:
         description: "Escrow to pay per session, in FLOP"
         required: true
         default: "9"
-      sessions:
-        description: "How many paid sessions in this run"
-        required: true
-        default: "1"
       miner:
         description: "Optional: a specific miner SS58 address"
         required: false
@@ -41,7 +36,7 @@ concurrency:
 jobs:
   spend:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -54,6 +49,10 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
             stopped=$(gh issue list --state open --search 'in:title "Testnet spend stopped"' --json number --jq length)
             if [ "$stopped" != "0" ]; then
+              skip=true
+            fi
+            last=$(gh issue list --state all --search 'in:title "Testnet spend sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+            if [ -n "$last" ] && [ "$(date -u -d "$last" +%s)" -gt "$(date -u -d '20 hours ago' +%s)" ]; then
               skip=true
             fi
           fi
@@ -84,45 +83,58 @@ jobs:
           done
           wc -c comments.txt
 
-      - name: Find a miner and spend
+      - name: Find a miner and spend (retry until one session settles)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
           MAX_FLOP: ${{ inputs.max_flop || '9' }}
-          SESSIONS: ${{ inputs.sessions || '1' }}
           MINER: ${{ inputs.miner }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          if [ "$SEND" != "true" ]; then SESSIONS=1; fi
-          ok=0
-          final=0
-          for i in $(seq 1 "$SESSIONS"); do
-            echo "=== session $i of $SESSIONS"
+          max_attempts=3
+          attempt=1
+          success=0
+          unknown=0
+          nofunds=0
+          code=1
+          while [ "$attempt" -le "$max_attempts" ]; do
+            echo "=== attempt $attempt of $max_attempts"
             node spend.mjs 2>&1 | tee out.txt
             code=${PIPESTATUS[0]}
-            if [ "$code" = "0" ] && { [ "$SEND" != "true" ] || grep -q '^SPEND OK' out.txt; }; then
-              ok=$((ok+1))
-            else
-              final=${code:-1}
-              if [ "$final" = "0" ]; then final=1; fi
-              break
-            fi
-            sleep 20
+            if [ "$SEND" != "true" ]; then break; fi
+            if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
+            if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
+            if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
+            attempt=$((attempt+1))
+            if [ "$attempt" -le "$max_attempts" ]; then sleep 180; fi
           done
-          echo "sessions ok: $ok of $SESSIONS"
 
-          # A settled spend unlocks the faucet: reopen claiming by closing the claim-stopped issue
-          if [ "$SEND" = "true" ] && [ "$ok" -gt 0 ]; then
+          if [ "$SEND" != "true" ]; then
+            exit $code
+          fi
+
+          if [ "$success" = "1" ]; then
+            gh issue create --title "Testnet spend sent" --body "A paid session of $MAX_FLOP FLOP settled. See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            # give the faucet's indexer time to see the settled spend, then let the claim agent go
+            sleep 300
             for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
               gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
             done
+            exit 0
           fi
 
-          # Dangerous case: channel outcome unknown. Stop all scheduled spends until a human checks.
-          if [ "$final" != "0" ] && grep -qE 'outcome unknown|retain the original intent' out.txt; then
+          if [ "$unknown" = "1" ]; then
             gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, check it on the explorer, then close this issue to let scheduled spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            exit 1
           fi
-          exit $final
+
+          if [ "$nofunds" = "1" ]; then
+            echo "Not enough free FLOP yet (waiting for the faucet grant). Will try again on the next scheduled run."
+            exit 0
+          fi
+
+          echo "No session settled in this run. Will try again on the next scheduled run."
+          exit 1
