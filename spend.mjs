@@ -15,6 +15,7 @@ const SEND = process.env.SEND === "true";
 const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
 const RESERVE = 50_000_000_000_000_000n; // keep 0.05 FLOP free for fees
+const SESSION_TIMEOUT_MS = 15 * 60 * 1000; // give up on one paid session after 15 minutes
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
@@ -125,8 +126,15 @@ async function main() {
 
   const escrow = parseFlop(process.env.MAX_FLOP || "0.005");
 
-  const g = await http(RPC_HTTP, { jsonrpc: "2.0", id: 1, method: "chain_getBlockHash", params: [0] });
-  if (g.json?.result !== GENESIS) stop("RPC block 0 does not match the Testnet genesis");
+  let g;
+  for (let k = 0; k < 4; k++) {
+    g = await http(RPC_HTTP, { jsonrpc: "2.0", id: 1, method: "chain_getBlockHash", params: [0] }, 15000);
+    if (g.json?.result) break;
+    console.log("RPC genesis check got no answer, retrying...");
+    await sleep(5000);
+  }
+  if (!g.json?.result) stop("RPC did not answer the genesis check; try again later (nothing was paid)");
+  if (g.json.result !== GENESIS) stop("RPC block 0 does not match the Testnet genesis");
 
   let list;
   const om = (process.env.MINER || "").trim();
@@ -166,6 +174,7 @@ async function main() {
 
   for (const c of list.slice(0, 3)) {
     console.log(`paying ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug})`);
+    let preparedId = null;
     try {
       const chat = {
         version: "flop.chat-turn.v2",
@@ -176,7 +185,9 @@ async function main() {
         ],
         max_tokens: 64,
       };
-      const result = await sdk.runDirectSession({
+      const timer = { id: null };
+      const result = await Promise.race([
+        sdk.runDirectSession({
         api,
         signer: pair,
         miner: c.miner,
@@ -186,9 +197,12 @@ async function main() {
         maxFlop: escrow,
         via: "force",
         maxDurationSeconds: 1200,
-        onPrepared: async (intent) => { console.log("channel prepared:", hex(intent.channelId)); },
+        onPrepared: async (intent) => { preparedId = hex(intent.channelId); console.log("channel prepared:", preparedId); },
         onVerified: async () => { console.log("reply verified"); },
-      });
+        }),
+        new Promise((_, rej) => { timer.id = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
+      ]);
+      clearTimeout(timer.id);
       console.log("SPEND OK");
       console.log("miner:", c.miner);
       console.log("channel:", hex(result.channelId));
@@ -199,6 +213,7 @@ async function main() {
     } catch (e) {
       const msg = String(e?.message || e).slice(0, 300);
       console.log("session failed:", msg);
+      if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
       if (/outcome unknown/i.test(msg)) stop("open outcome unknown; not retrying. Keep the channel id printed above.");
       await sleep(5000);
     }
