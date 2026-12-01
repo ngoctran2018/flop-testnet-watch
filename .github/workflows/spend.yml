@@ -2,8 +2,8 @@ name: FLOP Testnet agent spend
 
 on:
   schedule:
-    # 5 runs per day, 2 sessions of 1 FLOP each = about 10 FLOP per day
-    - cron: "11 0,5,10,15,20 * * *"
+    # once a day at 03:30 UTC (10:30 Vietnam time), one session of 9 FLOP
+    - cron: "30 3 * * *"
   workflow_dispatch:
     inputs:
       send:
@@ -15,11 +15,11 @@ on:
       max_flop:
         description: "Escrow to pay per session, in FLOP"
         required: true
-        default: "1"
+        default: "9"
       sessions:
         description: "How many paid sessions in this run"
         required: true
-        default: "2"
+        default: "1"
       miner:
         description: "Optional: a specific miner SS58 address"
         required: false
@@ -89,8 +89,8 @@ jobs:
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
-          MAX_FLOP: ${{ inputs.max_flop || '1' }}
-          SESSIONS: ${{ inputs.sessions || '2' }}
+          MAX_FLOP: ${{ inputs.max_flop || '9' }}
+          SESSIONS: ${{ inputs.sessions || '1' }}
           MINER: ${{ inputs.miner }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
