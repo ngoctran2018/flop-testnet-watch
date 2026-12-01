@@ -1,0 +1,72 @@
+name: FLOP Testnet agent spend
+
+on:
+  workflow_dispatch:
+    inputs:
+      send:
+        description: "false = dry run (find and check miners only), true = pay one small session"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      max_flop:
+        description: "Escrow to pay, in FLOP (smallest working value is about 0.005)"
+        required: true
+        default: "0.005"
+      miner:
+        description: "Optional: a specific miner SS58 address"
+        required: false
+        default: ""
+      endpoint:
+        description: "Optional: that miner's https endpoint"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  spend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install libraries (polkadot-js and the official FLOP SDK)
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
+
+      - name: Collect miner candidates from public FLOP issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          : > comments.txt
+          for n in 1884 1338; do
+            gh api "repos/flop-labs/network/issues/$n" --jq '.body // ""' >> comments.txt || true
+            echo "=====COMMENT=====" >> comments.txt
+            gh api --paginate "repos/flop-labs/network/issues/$n/comments" --jq '.[] | .body + "\n=====COMMENT====="' >> comments.txt || true
+          done
+          wc -c comments.txt
+
+      - name: Find a miner and spend
+        env:
+          AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
+          SEND: ${{ inputs.send }}
+          MAX_FLOP: ${{ inputs.max_flop }}
+          MINER: ${{ inputs.miner }}
+          ENDPOINT: ${{ inputs.endpoint }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          node spend.mjs 2>&1 | tee out.txt
+          code=${PIPESTATUS[0]}
+          if [ "$SEND" = "true" ] && grep -q '^SPEND OK' out.txt; then
+            gh issue create --title "Testnet spend sent" --body "A paid session settled. See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID . If the faucet claim issue is still open, close the issue titled Testnet claim stopped so the agent can claim again."
+          fi
+          exit $code
