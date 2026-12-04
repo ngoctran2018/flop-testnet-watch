@@ -16,12 +16,15 @@ const ALL = (process.env.MAX_FLOP || "").trim().toLowerCase() === "all";
 const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
 const RESERVE = 500_000_000_000_000_000n; // keep 0.5 FLOP free for fees and refund calls
+const MINER_FEE_MIN = 3_000_000_000_000_000_000n; // a miner needs about 3 FLOP free to pay its evidence fees
+const REFUND_FEE_MIN = 20_000_000_000_000_000n; // 0.02 FLOP for one refund call
 const SESSION_TIMEOUT_MS = 28 * 60 * 1000; // give up on one paid session after 28 minutes
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
 const hex = (u8) => Buffer.from(u8).toString("hex");
 const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
+const num = (s) => Number(String(s).replace(/,/g, ""));
 
 function parseFlop(s) {
   if (!/^\d+(\.\d{1,18})?$/.test(s)) stop("an amount setting is not a valid number");
@@ -44,6 +47,73 @@ async function connect() {
 
 async function freeOf(api, address) {
   return (await api.query.system.account(address)).data.free.toBigInt();
+}
+
+// Refund an escrow ourselves on a fresh connection (the refund calls are permissionless).
+// Returns "recovered", "gone" (already closed or refunded) or "failed".
+async function selfRecover(pair, channelHex) {
+  const id = "0x" + String(channelHex).replace(/^0x/, "");
+  for (let k = 0; k < 6; k++) {
+    let a = null;
+    try {
+      a = await connect();
+      const head = await a.rpc.chain.getFinalizedHead();
+      const header = await a.rpc.chain.getHeader(head);
+      const finalized = header.number.toNumber();
+      const at = await a.at(head);
+      const ch = await at.query.computeChannel.channels(id);
+      if (ch.isNone) { await a.disconnect(); return "gone"; }
+      const human = ch.unwrap().toHuman();
+      const sf = human && human.state;
+      const name = typeof sf === "string" ? sf : Object.keys(sf || {})[0] || JSON.stringify(human);
+      if (/Closed|Settled/i.test(name)) { await a.disconnect(); return "gone"; }
+      let call = null;
+      let deadline = 0;
+      if (/PendingAck/i.test(name)) { call = "expireForceOpen"; deadline = num(sf && sf.PendingAck && sf.PendingAck.ackDeadline); }
+      else if (/Settling/i.test(name)) { call = "finalize"; }
+      else if (/Open/i.test(name)) { call = "timeout"; deadline = num(human.openedAt) + num(human.sla && human.sla.maxDuration); }
+      if (!call) { await a.disconnect(); return "failed"; }
+      if (deadline && finalized <= deadline) {
+        const waitS = Math.min(Math.ceil((deadline - finalized) * 1.1) + 20, 1500);
+        console.log(`channel is ${name}: waiting ${waitS}s for block ${deadline} before calling ${call}`);
+        await a.disconnect();
+        await sleep(waitS * 1000);
+        continue;
+      }
+      if (!a.tx.computeChannel || !a.tx.computeChannel[call]) { await a.disconnect(); return "failed"; }
+      const free = await freeOf(a, pair.address);
+      if (free < REFUND_FEE_MIN) {
+        console.log("not enough free FLOP for the refund fee");
+        await a.disconnect();
+        return "failed";
+      }
+      await Promise.race([
+        new Promise((resolve, reject) => {
+          a.tx.computeChannel[call](id).signAndSend(pair, ({ status, dispatchError }) => {
+            if (dispatchError) {
+              let msg = String(dispatchError);
+              if (dispatchError.isModule) {
+                const d = a.registry.findMetaError(dispatchError.asModule);
+                msg = `${d.section}.${d.name}`;
+              }
+              reject(new Error(msg));
+            } else if (status.isFinalized) {
+              resolve();
+            }
+          }).catch(reject);
+        }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("finalization timeout")), 300000)),
+      ]);
+      console.log("refund call finalized:", call);
+      await a.disconnect();
+      return "recovered";
+    } catch (e) {
+      console.log("self-recovery attempt failed:", String(e && e.message ? e.message : e).slice(0, 200));
+      try { if (a) await a.disconnect(); } catch {}
+      await sleep(10000);
+    }
+  }
+  return "failed";
 }
 
 async function http(url, body, ms = 8000, maxLen = 16384) {
@@ -207,7 +277,23 @@ async function main() {
   const supported = sdk.SUPPORTED_SPEC_VERSIONS;
   if (supported && ![...supported].map(Number).includes(spec)) stop(`SDK does not support runtime ${spec}`);
 
-  for (const c of list.slice(0, 3)) {
+  let tries = 0;
+  for (const c of list.slice(0, 10)) {
+    if (tries >= 3) break;
+    // the public RPC sometimes drops the websocket: use a fresh connection when that happened
+    if (!api.isConnected) {
+      try { await api.disconnect(); } catch {}
+      api = await connect();
+      if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+    }
+    // a miner with less than about 3 FLOP free cannot pay its evidence fees and never acknowledges
+    let mfree = null;
+    try { mfree = await freeOf(api, c.miner); } catch {}
+    if (mfree !== null && mfree < MINER_FEE_MIN) {
+      console.log(`skipping ${c.miner.slice(0, 8)}...: miner fee balance ${fmt(mfree)} FLOP is below 3`);
+      continue;
+    }
+    tries++;
     // re-read the balance for every miner, because a failed try may still hold funds for a while
     const free = await freeOf(api, pair.address);
     let esc = escrow;
@@ -241,7 +327,11 @@ async function main() {
           maxFlop: esc,
           via: "force",
           maxDurationSeconds: 1200,
-          onPrepared: async (intent) => { preparedId = hex(intent.channelId); console.log("channel prepared:", preparedId); },
+          onPrepared: async (intent) => {
+            const cid = intent.channelId;
+            preparedId = typeof cid === "string" ? cid.replace(/^0x/, "") : hex(cid);
+            console.log("channel prepared:", preparedId);
+          },
           onVerified: async () => { console.log("reply verified"); },
         }),
         new Promise((_, rej) => { timer.id = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
@@ -260,7 +350,13 @@ async function main() {
       console.log("session failed:", msg);
       if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
       if (/outcome unknown/i.test(msg)) stop("open outcome unknown; not retrying. Keep the channel id printed above.");
-      if (/recovery failed/i.test(msg)) stop(`open outcome unknown; on-chain recovery failed${preparedId ? " (channel " + preparedId + ")" : ""}; escrow may still be locked. Run the recover workflow with this channel id before spending again.`);
+      if (/recovery failed/i.test(msg)) {
+        if (!preparedId) stop("open outcome unknown; on-chain recovery failed and no channel id was captured; run the recover workflow with the channel id from the log.");
+        console.log("the SDK could not refund the escrow; trying our own refund on a fresh connection...");
+        const r = await selfRecover(pair, preparedId);
+        if (r === "failed") stop(`open outcome unknown; on-chain recovery failed (channel ${preparedId}); escrow may still be locked. Run the recover workflow with this channel id before spending again.`);
+        console.log("refund result:", r);
+      }
       await sleep(5000);
     }
   }
