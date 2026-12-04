@@ -6,20 +6,27 @@ import { ApiPromise, WsProvider } from "@polkadot/api";
 const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
 const RPC_WS = "wss://testnet.flop.network";
 const SEND = process.env.SEND === "true";
-const CHANNEL = (process.env.CHANNEL_ID || "").trim().toLowerCase().replace(/^0x/, "");
 const FEE_MIN = 20_000_000_000_000_000n; // need at least 0.02 FLOP free for the fee
+
+let raw = (process.env.CHANNEL_ID || "").trim().toLowerCase().replace(/^0x/, "");
+// accept the long form printed by an older spend.mjs: the hex of the text "0x<64 hex>"
+if (/^[0-9a-f]{132}$/.test(raw) && raw.startsWith("3078")) {
+  raw = Buffer.from(raw, "hex").toString("utf8").replace(/^0x/, "");
+}
+const CHANNEL = raw;
 
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
 const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
 
 async function main() {
-  if (!/^[0-9a-f]{64}$/.test(CHANNEL)) stop("CHANNEL_ID must be 64 hex characters");
+  if (!/^[0-9a-f]{64}$/.test(CHANNEL)) stop("CHANNEL_ID must be 64 hex characters (or the long form that starts with 3078)");
   const phrase = (process.env.AGENT_WALLET_SEED || "").trim().split(/\s+/).join(" ");
   if (!phrase) stop("AGENT_WALLET_SEED is not set");
   await cryptoWaitReady();
   if (!mnemonicValidate(phrase)) stop("the secret is not a valid seed phrase");
   const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
   console.log("Wallet address:", pair.address);
+  console.log("channel id:", "0x" + CHANNEL);
 
   let timer;
   const api = await Promise.race([
