@@ -19,6 +19,7 @@ const RESERVE = 500_000_000_000_000_000n; // keep 0.5 FLOP free for fees and ref
 const MINER_FEE_MIN = 3_000_000_000_000_000_000n; // a miner needs about 3 FLOP free to pay its evidence fees
 const REFUND_FEE_MIN = 20_000_000_000_000_000n; // 0.02 FLOP for one refund call
 const SESSION_TIMEOUT_MS = 28 * 60 * 1000; // give up on one paid session after 28 minutes
+const MAX_TRIES = 3;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
@@ -43,6 +44,13 @@ async function connect() {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function freshApi(old) {
+  try { if (old) await old.disconnect(); } catch {}
+  const a = await connect();
+  if (a.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+  return a;
 }
 
 async function freeOf(api, address) {
@@ -177,6 +185,15 @@ async function pool(items, n, fn) {
   return out;
 }
 
+function shuffle(a) {
+  const b = [...a];
+  for (let i = b.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [b[i], b[j]] = [b[j], b[i]];
+  }
+  return b;
+}
+
 async function rank(c) {
   const r = await http(EXPLORER + c.miner, null, 8000, 600000);
   const j = r.json;
@@ -202,7 +219,25 @@ async function proof(c) {
   const p = r.json?.proof || r.json;
   const slug = p?.model_identity?.requested_slug;
   if (r.status !== 200 || typeof slug !== "string" || !slug) return null;
+  const ready = r.json?.ready ?? p?.ready;
+  if (ready === false) return null; // the miner says it is not ready
   return { ...c, slug };
+}
+
+async function capacityOk(api, miner) {
+  try {
+    const fn = sdk.computeChannel && sdk.computeChannel.readMinerCapacity;
+    if (typeof fn !== "function") return true;
+    const head = await api.rpc.chain.getFinalizedHead();
+    const cap = await fn(api, miner, head.toHex());
+    if (cap && cap.fits === false) {
+      console.log(`skipping ${miner.slice(0, 8)}...: no free capacity (${cap.reason || "does not fit"})`);
+      return false;
+    }
+  } catch {
+    // unknown: do not block the miner
+  }
+  return true;
 }
 
 async function main() {
@@ -228,8 +263,7 @@ async function main() {
   let api = null;
   let escrow;
   if (ALL) {
-    api = await connect();
-    if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+    api = await freshApi(null);
     const free0 = await freeOf(api, pair.address);
     const spendable = free0 > RESERVE ? free0 - RESERVE : 0n;
     console.log(`free FLOP: ${fmt(free0)}`);
@@ -255,9 +289,12 @@ async function main() {
       .sort((a, b) => b.paid - a.paid)
       .slice(0, 30);
     console.log("recently settled on the explorer:", ranked.length);
-    list = (await pool(ranked, 4, proof)).filter(Boolean);
+    const proven = (await pool(ranked, 4, proof)).filter(Boolean);
+    // spread the load: shuffle inside the best group, so we do not all pick the same miner
+    const top = shuffle(proven.slice(0, 12));
+    list = [...top, ...proven.slice(12)];
   }
-  console.log("miners with a working info-proof:", list.length);
+  console.log("miners ready with a working info-proof:", list.length);
   for (const c of list.slice(0, 8)) {
     console.log(`candidate ${c.miner.slice(0, 8)}... ${new URL(c.endpoint).hostname} model=${c.slug} paid6h=${c.paid}`);
   }
@@ -269,23 +306,15 @@ async function main() {
     process.exit(0);
   }
 
-  if (!api) {
-    api = await connect();
-    if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
-  }
-  const spec = api.runtimeVersion.specVersion.toNumber();
-  const supported = sdk.SUPPORTED_SPEC_VERSIONS;
-  if (supported && ![...supported].map(Number).includes(spec)) stop(`SDK does not support runtime ${spec}`);
-
   let tries = 0;
-  for (const c of list.slice(0, 10)) {
-    if (tries >= 3) break;
-    // the public RPC sometimes drops the websocket: use a fresh connection when that happened
-    if (!api.isConnected) {
-      try { await api.disconnect(); } catch {}
-      api = await connect();
-      if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
-    }
+  for (const c of list.slice(0, 14)) {
+    if (tries >= MAX_TRIES) break;
+    // a fresh connection for every miner: the public RPC sometimes drops long-lived sockets
+    api = await freshApi(api);
+    const spec = api.runtimeVersion.specVersion.toNumber();
+    const supported = sdk.SUPPORTED_SPEC_VERSIONS;
+    if (supported && ![...supported].map(Number).includes(spec)) stop(`SDK does not support runtime ${spec}`);
+
     // a miner with less than about 3 FLOP free cannot pay its evidence fees and never acknowledges
     let mfree = null;
     try { mfree = await freeOf(api, c.miner); } catch {}
@@ -293,6 +322,8 @@ async function main() {
       console.log(`skipping ${c.miner.slice(0, 8)}...: miner fee balance ${fmt(mfree)} FLOP is below 3`);
       continue;
     }
+    if (!(await capacityOk(api, c.miner))) continue;
+
     tries++;
     // re-read the balance for every miner, because a failed try may still hold funds for a while
     const free = await freeOf(api, pair.address);
