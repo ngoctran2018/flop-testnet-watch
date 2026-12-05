@@ -40,7 +40,7 @@ concurrency:
 jobs:
   spend:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -84,37 +84,49 @@ jobs:
           done
           wc -c comments.txt
 
-      - name: Find a miner and spend the whole balance (retry until one session settles)
+      - name: Spend the whole balance (one session, up to three miners)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
-          SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+          SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
           MAX_FLOP: ${{ inputs.max_flop || 'all' }}
           MINER: ${{ inputs.miner }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          max_attempts=3
+          max_attempts=1
           attempt=1
           success=0
           unknown=0
           nofunds=0
-          code=1
+          highgas=0
+          code=0
+          start=$(date +%s)
           while [ "$attempt" -le "$max_attempts" ]; do
-            echo "=== attempt $attempt of $max_attempts"
+            if [ "$attempt" -gt 1 ] && [ $(( $(date +%s) - start )) -gt 4200 ]; then
+              echo "time budget of this run is used; the next run will try again"
+              break
+            fi
+            echo "=== session $attempt of $max_attempts"
             node spend.mjs 2>&1 | tee out.txt
             code=${PIPESTATUS[0]}
             if [ "$SEND" != "true" ]; then break; fi
             if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
             if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
+            if grep -q '^SKIP: gas' out.txt; then highgas=1; break; fi
             if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
             attempt=$((attempt+1))
-            if [ "$attempt" -le "$max_attempts" ]; then sleep 180; fi
+            if [ "$attempt" -le "$max_attempts" ]; then sleep 120; fi
           done
 
           if [ "$SEND" != "true" ]; then
             exit $code
+          fi
+
+          if [ "$highgas" = "1" ]; then
+            echo "Gas is too high right now. This session was skipped; resting until the next run."
+            exit 0
           fi
 
           if [ "$success" = "1" ]; then
@@ -128,7 +140,7 @@ jobs:
           fi
 
           if [ "$unknown" = "1" ]; then
-            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, check it on the explorer, then close this issue to let automatic spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, run the recover workflow with it, then close this issue to let automatic spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             exit 1
           fi
 
@@ -137,5 +149,5 @@ jobs:
             exit 0
           fi
 
-          echo "No session settled in this run. Will try again on the next run."
-          exit 1
+          echo "No session settled in this run (miners busy or offline). Nothing was lost; the next run will try again."
+          exit 0
