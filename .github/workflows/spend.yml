@@ -108,6 +108,9 @@ jobs:
           MINER: ${{ inputs.miner }}
           PROMPT: ${{ vars.FLOP_PROMPT }}
           LOW_MIN_ESCROW: ${{ vars.LOW_MIN_ESCROW }}
+          AVOID_MINERS: ${{ vars.AVOID_MINERS }}
+          SLOW_SECONDS: ${{ vars.SLOW_SECONDS }}
+          SLOW_DAYS: ${{ vars.SLOW_DAYS }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
         run: |
