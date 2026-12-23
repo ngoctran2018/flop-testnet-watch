@@ -3,38 +3,43 @@ name: FLOP Testnet recover channel
 on:
   workflow_dispatch:
     inputs:
-      channel_id:
-        description: "Channel id (64 hex characters, with or without 0x)"
+      channel:
+        description: "Channel id(s), cách nhau bằng dấu cách"
         required: true
       send:
-        description: "false = only read the channel state, true = send the recovery call"
+        description: "true = hoàn tiền, false = chỉ đọc"
         required: true
-        default: "false"
+        default: "true"
         type: choice
-        options: ["false", "true"]
+        options: ["true", "false"]
 
 permissions:
   contents: read
 
+concurrency:
+  group: flop-recover
+  cancel-in-progress: false
+
 jobs:
   recover:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-
-      - name: Install polkadot-js libraries
-        run: |
+      - run: |
           npm init -y >/dev/null
           npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto
-
       - name: Recover
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
-          CHANNEL_ID: ${{ inputs.channel_id }}
+          LIST: ${{ inputs.channel }}
           SEND: ${{ inputs.send }}
-        run: node recover.mjs
+        run: |
+          failed=0
+          for ch in $(printf '%s' "$LIST" | grep -oE '0x[0-9a-fA-F]{64}' | sort -u); do
+            CHANNEL="$ch" node recover.mjs || failed=1
+          done
+          exit $failed
