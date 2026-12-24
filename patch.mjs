@@ -38,6 +38,10 @@ patch("spend.mjs", [
 ]);
 
 patch("multi.mjs", [
+  // dùng đúng tên model miner khai báo trong proof (tránh lỗi "request model differs from the session model")
+  ["const model = t.model || MODEL_ENV;", "let model = t.model || MODEL_ENV;"],
+  ["if (!idr) return skip(\"its model identity could not be built\", true);",
+   "if (!idr) return skip(\"its model identity could not be built\", true);\n  if (idr.id.requestedSlug && idr.id.requestedSlug !== model) { console.log(`model: \"${model}\" -> \"${idr.id.requestedSlug}\" (the name the miner declares)`); model = idr.id.requestedSlug; }"],
   // ghi lại nonce trước mỗi lượt: nếu RPC trễ mà ví CHƯA gửi giao dịch nào thì lần thử lại không bị tính là mở channel lần 2
   ["const tTurn = Date.now();",
    "const tTurn = Date.now();\n    const nextNonce = async () => { try { return (await api.rpc.system.accountNextIndex(pair.address)).toString(); } catch { return null; } };\n    const nonce0 = await nextNonce();"],
