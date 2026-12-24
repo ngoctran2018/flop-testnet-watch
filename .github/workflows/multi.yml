@@ -96,6 +96,7 @@ jobs:
           MAX_FEE_MULTIPLIER: ${{ vars.MAX_FEE_MULTIPLIER }}
           INDEXER_URL: ${{ vars.INDEXER_URLS }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
+          RPC_URLS: ${{ vars.RPC_URLS || 'wss://flop-testnet-rpc.publicnode.com,wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws' }}
         run: |
           set +e
           node multi.mjs 2>&1 | tee out.txt
@@ -118,6 +119,7 @@ jobs:
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           SEND: "true"
+          RPC_URLS: ${{ vars.RPC_URLS || 'wss://flop-testnet-rpc.publicnode.com,wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws' }}
         run: |
           set +e
           if [ ! -f out.txt ]; then exit 0; fi
