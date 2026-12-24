@@ -38,6 +38,9 @@ patch("spend.mjs", [
 ]);
 
 patch("multi.mjs", [
+  // ghi lại nonce trước mỗi lượt: nếu RPC trễ mà ví CHƯA gửi giao dịch nào thì lần thử lại không bị tính là mở channel lần 2
+  ["const tTurn = Date.now();",
+   "const tTurn = Date.now();\n    const nextNonce = async () => { try { return (await api.rpc.system.accountNextIndex(pair.address)).toString(); } catch { return null; } };\n    const nonce0 = await nextNonce();"],
   ["status: debited > 0n ? \"cost\" : \"skip\"", "status: opens > 0 ? \"cost\" : \"skip\""],
   ["console.log(\"two sessions in a row cost money without a settled result: stopping this pass\");",
    "console.log(\"BOTH SESSIONS FAILED\");"],
@@ -54,7 +57,7 @@ patch("multi.mjs", [
   const entries = [...favs, ...others].map((t) => ({ t, dead: false, fails: 0 }));`],
   // RPC chậm (finalized head cũ) là lỗi máy chủ blockchain: chờ 15 giây rồi thử lại, và không né miner vì lỗi này
   ["if (kind === \"deadline\" && deadlineHits < 2) {",
-   "if (/finalized head is/i.test(msg) && tries <= 12) { console.log(`turn ${i + 1}: RPC is behind, waiting 15s`); await sleep(15000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
+   "if (/finalized head is/i.test(msg) && tries <= 12) { console.log(`turn ${i + 1}: RPC is behind, waiting 15s`); await sleep(15000); if (done === 0 && opens > 0 && nonce0 !== null && (await nextNonce()) === nonce0) opens = 0; continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
   ["if (!resuming && known.badUntil && known.badUntil > Date.now())", "if (!resuming && known.badUntil && known.badUntil > Date.now() && !/finalized head/i.test(known.badWhy || \"\"))"],
   // miner nhận việc mà không chốt channel: né 72 giờ
   ["badUntil: Date.now() + BAD_HOURS * 3600e3, badWhy: \"channel not settled\"", "badUntil: Date.now() + 72 * 3600e3, badWhy: \"channel not settled\""],
