@@ -75,7 +75,8 @@ patch("multi.mjs", [
    "if (live.gaveUp && done > 0) { console.log(\"no more turns: reconnecting, then settling the verified ones\"); live.settling = true; live.gaveUp = false; live.outageSince = null; await waitConnected(api, 600000); }"],
   // RPC chậm thì channel chưa hề mở: không tính là phiên tốn tiền (không gây BOTH SESSIONS FAILED)
   ["status: opens > 0 ? \"cost\" : \"skip\"", "status: opens > 0 && !/finalized head is/i.test(stopWhy) ? \"cost\" : \"skip\""],
-  // thử từng RPC trước khi dùng: đúng mạng Testnet, trả lời trong 6 giây, không trễ quá 6 block so với máy mới nhất
+  // thử từng RPC trước khi dùng: đúng mạng Testnet, trả lời trong 6 giây, không trễ quá 6 block so với máy mới nhất.
+  // testnet.flop.network (hay rớt 1006) và OnFinality (chặn request) chỉ dùng khi không còn RPC nào khác.
   ["async function connectApi() {", `async function probeRpc(url) {
   return new Promise((res) => {
     let ws, head = null, done = false;
@@ -98,11 +99,15 @@ patch("multi.mjs", [
 }
 async function pickRpcs() {
   if (typeof WebSocket !== "function") return;
-  const r = await Promise.all(RPC_LIST.map(probeRpc));
+  const extra = ["wss://flop-testnet-rpc.publicnode.com", "wss://flop-testnet-rpc.rubynodes.io", "wss://flop-test.corenodehq.xyz", "wss://flop.rpc.testnet.cumulo.me"];
+  const r = await Promise.all([...new Set([...RPC_LIST, ...extra])].map(probeRpc));
   const max = Math.max(0, ...r.map((x) => x.n || 0));
   for (const x of r) console.log("RPC " + hostOf(x.url) + ": " + (x.n === null ? "no good answer" : (max - x.n) + " block(s) behind"));
-  const good = r.filter((x) => x.n !== null && max - x.n <= 6).map((x) => x.url);
+  const ok = r.filter((x) => x.n !== null && max - x.n <= 6).sort((a, b) => b.n - a.n).map((x) => x.url);
+  const others = ok.filter((u) => hostOf(u) !== "testnet.flop.network" && !u.includes("onfinality"));
+  const good = others.length ? others : ok;
   if (good.length) RPC_LIST.splice(0, RPC_LIST.length, ...good);
+  console.log("using RPC: " + RPC_LIST.map(hostOf).join(", "));
 }
 async function connectApi() {
   await pickRpcs();`],
