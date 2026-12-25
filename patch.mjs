@@ -67,7 +67,7 @@ patch("multi.mjs", [
   ["rep = await guard(session.close());",
    "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 40 || (k >= 5 && classify(e && e.message ? e.message : e) !== \"connectivity\")) throw e; console.log(\"close failed, trying again in 20s\"); await sleep(20000); } }"],
   // bỏ RPC OnFinality (chặn "Too Many Requests"), và coi lỗi đó là lỗi kết nối để thử lại
-  ["wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com", "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com,wss://flop-testnet-rpc.rubynodes.io,wss://flop-test.corenodehq.xyz,wss://flop.rpc.testnet.cumulo.me"],
+  ["wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com", "wss://flop-testnet-rpc.publicnode.com,wss://flop-testnet-rpc.rubynodes.io,wss://flop-test.corenodehq.xyz,wss://flop.rpc.testnet.cumulo.me,wss://testnet.flop.network"],
   ["429)\\b|fetch failed", "429)\\b|Too Many Requests|fetch failed"],
   // không tạm dừng nữa: nối lại rồi đóng channel để chốt các lượt đã verify
   ["const guard = (p) => Promise.race(", "const guard = (p) => live.settling ? p : Promise.race("],
@@ -75,8 +75,7 @@ patch("multi.mjs", [
    "if (live.gaveUp && done > 0) { console.log(\"no more turns: reconnecting, then settling the verified ones\"); live.settling = true; live.gaveUp = false; live.outageSince = null; await waitConnected(api, 600000); }"],
   // RPC chậm thì channel chưa hề mở: không tính là phiên tốn tiền (không gây BOTH SESSIONS FAILED)
   ["status: opens > 0 ? \"cost\" : \"skip\"", "status: opens > 0 && !/finalized head is/i.test(stopWhy) ? \"cost\" : \"skip\""],
-  // thử từng RPC trước khi dùng: đúng mạng Testnet, trả lời trong 6 giây, không trễ quá 6 block so với máy mới nhất.
-  // testnet.flop.network (hay rớt 1006) và OnFinality (chặn request) chỉ dùng khi không còn RPC nào khác.
+  // thử từng RPC trước khi dùng: đúng mạng Testnet, trả lời trong 6 giây, không trễ quá 6 block so với máy mới nhất
   ["async function connectApi() {", `async function probeRpc(url) {
   return new Promise((res) => {
     let ws, head = null, done = false;
@@ -99,19 +98,60 @@ patch("multi.mjs", [
 }
 async function pickRpcs() {
   if (typeof WebSocket !== "function") return;
-  const extra = ["wss://flop-testnet-rpc.publicnode.com", "wss://flop-testnet-rpc.rubynodes.io", "wss://flop-test.corenodehq.xyz", "wss://flop.rpc.testnet.cumulo.me"];
-  const r = await Promise.all([...new Set([...RPC_LIST, ...extra])].map(probeRpc));
+  const r = await Promise.all(RPC_LIST.map(probeRpc));
   const max = Math.max(0, ...r.map((x) => x.n || 0));
   for (const x of r) console.log("RPC " + hostOf(x.url) + ": " + (x.n === null ? "no good answer" : (max - x.n) + " block(s) behind"));
-  const ok = r.filter((x) => x.n !== null && max - x.n <= 6).sort((a, b) => b.n - a.n).map((x) => x.url);
-  const others = ok.filter((u) => hostOf(u) !== "testnet.flop.network" && !u.includes("onfinality"));
-  const good = others.length ? others : ok;
+  const good = r.filter((x) => x.n !== null && max - x.n <= 6).map((x) => x.url);
   if (good.length) RPC_LIST.splice(0, RPC_LIST.length, ...good);
-  console.log("using RPC: " + RPC_LIST.map(hostOf).join(", "));
 }
 async function connectApi() {
   await pickRpcs();`],
   // MIN_OFFER_FLOP: bỏ qua miner có escrow tối thiểu thấp hơn mức này
   ["if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {",
    "if (!resuming && offer && num(env.MIN_OFFER_FLOP, 0) > 0 && offer.minEscrow < flopToPlanck(num(env.MIN_OFFER_FLOP, 0))) return skip(`its minimum escrow ${fmtFlop(offer.minEscrow)} FLOP is below MIN_OFFER_FLOP`);\n  if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {"],
+  // trước khi mở: chỉ mở khi block đã xác nhận (finalized) theo kịp block mới nhất; chưa mất phí
+  ["if (/open/i.test(String(kind))) {",
+   "if (/open/i.test(String(kind))) {\n        for (let k = 0; ; k++) {\n          const best = (await api.rpc.chain.getHeader()).number.toNumber();\n          const fin = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();\n          console.log(`finality gap: ${best - fin} block(s)`);\n          if (best - fin <= 6) break;\n          if (k >= 30) throw new Error(\"the finalized head is lagging; not opening now\");\n          await sleep(10000);\n        }"],
+  // block đang đầy: kèm tip cho giao dịch computeChannel (mặc định 0.06 FLOP, đổi bằng biến TIP_FLOP, 0 = tắt)
+  ["const api = await connectApi();",
+   "const api = await connectApi();\n  {\n    const tipF = env.TIP_FLOP ? Number(env.TIP_FLOP) : 0.06;\n    const proto = Object.getPrototypeOf(api.tx.system.remark(\"0x\"));\n    const orig = proto.signAsync;\n    if (tipF > 0 && tipF <= 0.5 && typeof orig === \"function\") {\n      proto.signAsync = async function (acc, opts) {\n        if (this.method && this.method.method === \"openChannelWithProfiledOffer\") await checkOfferNonce(api, this);\n        if (this.method && this.method.section === \"computeChannel\") {\n          console.log(`tip ${tipF} FLOP added to computeChannel.${this.method.method}`);\n          opts = { ...(opts || {}), tip: flopToPlanck(tipF) };\n        }\n        return orig.call(this, acc, opts);\n      };\n      console.log(\"tip hook ready\");\n    } else console.log(\"tip hook NOT installed\");\n  }"],
+  // kiểm tra offer đã bị dùng chưa NGAY TRƯỚC KHI KÝ (block mới nhất + hàng chờ); đã dùng thì dừng, chưa mất phí
+  ["async function main() {", String.raw`function deepFind(o, re) {
+  if (!o || typeof o !== "object") return undefined;
+  for (const [k, v] of Object.entries(o)) if (re.test(k) && v !== null && typeof v !== "object") return v;
+  for (const v of Object.values(o)) { const x = deepFind(v, re); if (x !== undefined) return x; }
+  return undefined;
+}
+const offerKey = (ext) => { const j = ext.method.toHuman ? ext.method.toHuman().args : null; const k = ext.method.toJSON ? ext.method.toJSON().args : null; return { miner: deepFind(k, /^miner$/i) ?? deepFind(j, /^miner$/i), nonce: deepFind(k, /^(offer_?)?nonce$/i), args: k }; };
+async function checkOfferNonce(api, ext) {
+  let key, used = false, pending = false;
+  try {
+    key = offerKey(ext);
+    if (key.miner === undefined || key.nonce === undefined) { console.log("offer check skipped: fields not found: " + jsonSafe(key.args).slice(0, 300)); return; }
+    const v = await api.query.computeChannel.usedOfferNonces(key.miner, key.nonce);
+    used = v.isSome !== undefined ? v.isSome : v.toJSON() === true;
+  } catch (e) { console.log("offer check skipped: " + short(e && e.message ? e.message : e, 160)); return; }
+  try {
+    for (const p of await api.rpc.author.pendingExtrinsics()) {
+      if (p.method.method !== "openChannelWithProfiledOffer") continue;
+      const o = offerKey(p);
+      if (String(o.miner) === String(key.miner) && String(o.nonce) === String(key.nonce)) pending = true;
+    }
+  } catch {}
+  console.log("offer check: nonce " + (used ? "ALREADY USED" : pending ? "ALREADY IN THE QUEUE" : "free"));
+  if (used || pending) throw new Error("offer nonce already taken; nothing sent");
+}
+async function main() {`],
+  ["!/finalized head is/i.test(stopWhy)", "!/finalized head is|nothing sent/i.test(stopWhy)"],
 ]);
+
+// SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
+try {
+  const dir = "node_modules/@flop-labs/sdk";
+  console.log("SDK version: " + JSON.parse(readFileSync(dir + "/package.json", "utf8")).version);
+  const f = dir + "/dist/watch-transaction.js";
+  const src = readFileSync(f, "utf8");
+  const n = (src.match(/\b(120_000|120000|12e4)\b/g) || []).length;
+  if (n) writeFileSync(f, src.replace(/\b(120_000|120000|12e4)\b/g, "600000"));
+  console.log(n ? `SDK wait raised to 600s (${n} place(s))` : "SDK wait NOT changed: 120s value not found");
+} catch (e) { console.log("SDK wait NOT changed: " + e.message); }
